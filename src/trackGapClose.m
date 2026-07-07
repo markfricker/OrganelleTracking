@@ -19,6 +19,16 @@ function tracks = trackGapClose(tracks, detections, p)
 %   Any gap that would require displacement > p.maxDisplacement x gap x 1.5
 %   is forbidden (Inf cost).
 %
+%   Candidate search is bucketed by frame (see below) rather than comparing
+%   every end against every start -- for large track counts, building the
+%   full nTracks x nTracks matrix (mostly Inf, since only nearby-frame pairs
+%   are ever valid) makes assignDetectionsToTracks's Hungarian solver the
+%   real bottleneck: it doesn't exploit sparsity, so a huge mostly-Inf
+%   matrix is solved as if it were dense. Restricting the search to a
+%   gapMax-wide frame window per end, then solving the LAP only over the
+%   reduced set of tracks that actually have >=1 candidate, keeps the solve
+%   proportional to the real gap-closing problem size.
+%
 %   INPUTS
 %     tracks     : struct array from trackLinkLAP.
 %     detections : [nT x 1] cell from trackDetectionsExtract (reserved for
@@ -47,53 +57,75 @@ function tracks = trackGapClose(tracks, detections, p)
     endFrames   = arrayfun(@(t) t.frames(end),  tracks);
     startFrames = arrayfun(@(t) t.frames(1),    tracks);
 
-    % Identify candidate (end, start) pairs within gapMax.
-    % Rows = ends, cols = starts.
-    nEnds   = nTracks;
-    nStarts = nTracks;
-    cost    = inf(nEnds, nStarts);
+    % Bucket track starts by frame so each end only scans a gapMax-wide
+    % window of frames, not every other track.
+    maxFrame = max(startFrames);
+    startsByFrame = cell(maxFrame, 1);
+    for s = 1:nTracks
+        f = startFrames(s);
+        startsByFrame{f} = [startsByFrame{f}, s];
+    end
 
-    for e = 1:nEnds
-        for s = 1:nStarts
-            if s == e, continue, end
-            gap = startFrames(s) - endFrames(e);
-            if gap < 1 || gap > gapMax + 1
-                continue
-            end
+    % Collect valid (end, start) candidate pairs and their costs.
+    candE    = zeros(0, 1);
+    candS    = zeros(0, 1);
+    candCost = zeros(0, 1);
 
-            % Extrapolate end track position to start frame.
-            vx = tracks(e).vx(end);
-            vy = tracks(e).vy(end);
-            if isnan(vx), vx = 0; end
-            if isnan(vy), vy = 0; end
+    for e = 1:nTracks
+        vx = tracks(e).vx(end);
+        vy = tracks(e).vy(end);
+        if isnan(vx), vx = 0; end
+        if isnan(vy), vy = 0; end
+
+        for gap = 1:(gapMax + 1)
+            f = endFrames(e) + gap;
+            if f > maxFrame, break; end
+            candidates = startsByFrame{f};
+            if isempty(candidates), continue; end
+
             predX = tracks(e).x(end) + vx * gap;
             predY = tracks(e).y(end) + vy * gap;
-
-            dx = tracks(s).x(1) - predX;
-            dy = tracks(s).y(1) - predY;
-            dist = hypot(dx, dy);
-
             maxAllowed = maxDisp * gap * 1.5;
-            if dist > maxAllowed
-                continue
+
+            for s = candidates
+                if s == e, continue, end
+
+                dx = tracks(s).x(1) - predX;
+                dy = tracks(s).y(1) - predY;
+                dist = hypot(dx, dy);
+                if dist > maxAllowed
+                    continue
+                end
+
+                cDisp   = (dist / maxDisp)^2;
+                dTheta  = mod(abs(tracks(s).orientation(1) - tracks(e).orientation(end)), 180);
+                dTheta  = min(dTheta, 180 - dTheta);
+                cOrient = (dTheta / 90)^2;
+                c = (p.wDisp * cDisp + p.wOrient * cOrient) * (scale ^ (gap - 1));
+                if isnan(c), continue, end
+
+                candE(end+1, 1)    = e;    %#ok<AGROW>
+                candS(end+1, 1)    = s;    %#ok<AGROW>
+                candCost(end+1, 1) = c;    %#ok<AGROW>
             end
-
-            cDisp   = (dist / maxDisp)^2;
-            dTheta  = mod(abs(tracks(s).orientation(1) - tracks(e).orientation(end)), 180);
-            dTheta  = min(dTheta, 180 - dTheta);
-            cOrient = (dTheta / 90)^2;
-
-            cost(e, s) = (p.wDisp * cDisp + p.wOrient * cOrient) * (scale ^ (gap - 1));
         end
     end
 
-    % Solve LAP -- treat each track end/start as a "detection"/"track".
-    % Guard against NaN (e.g. from degenerate regionprops orientation values).
-    cost(isnan(cost)) = Inf;
-    if ~all(isinf(cost(:)))
-        [assignments, ~, ~] = assignDetectionsToTracks(cost, p.costNonAssignment);
-    else
+    % Solve the LAP only over tracks that actually have >=1 candidate.
+    if isempty(candE)
         assignments = zeros(0, 2);
+    else
+        activeE = unique(candE);
+        activeS = unique(candS);
+        eIdx = zeros(nTracks, 1); eIdx(activeE) = 1:numel(activeE);
+        sIdx = zeros(nTracks, 1); sIdx(activeS) = 1:numel(activeS);
+
+        cost = inf(numel(activeE), numel(activeS));
+        linIdx = sub2ind(size(cost), eIdx(candE), sIdx(candS));
+        cost(linIdx) = candCost;
+
+        [assignSub, ~, ~] = assignDetectionsToTracks(cost, p.costNonAssignment);
+        assignments = [activeE(assignSub(:,1)), activeS(assignSub(:,2))];
     end
 
     % Merge matched pairs (earlier segment absorbs later segment).
