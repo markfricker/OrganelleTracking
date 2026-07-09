@@ -190,6 +190,28 @@ function tEnd = appendSegment(tEnd, gf, gx, gy, gvx, gvy, tStart)
         tEnd.eccentricity= [tEnd.eccentricity, repmat(mean(tEnd.eccentricity),1,nGap)];
         tEnd.labelID     = [tEnd.labelID,      zeros(1, nGap, 'uint16')];
     end
+
+    % tStart's own first observation carries vx=vy=NaN (createTrack sets
+    % this for "no prior point yet" -- true while it was its own
+    % independent track segment, but false now: this frame is about to
+    % become an INTERIOR point of the merged track, with a perfectly good
+    % preceding point available (the last gap-interpolated frame, or
+    % tEnd's own last real point if there was no gap to interpolate).
+    % Recompute it here so a merged track doesn't carry a stale mid-track
+    % NaN -- otherwise any plot drawn against speed/velocity shows the
+    % track as two disconnected segments even though frames/position are
+    % perfectly continuous.
+    if isnan(tStart.vx(1)) || isnan(tStart.vy(1))
+        if nGap > 0
+            prevX = gx(end); prevY = gy(end);
+        else
+            prevX = tEnd.x(end); prevY = tEnd.y(end);
+        end
+        tStart.vx(1)    = tStart.x(1) - prevX;
+        tStart.vy(1)    = tStart.y(1) - prevY;
+        tStart.speed(1) = hypot(tStart.vx(1), tStart.vy(1));
+    end
+
     % Append start-segment observations.
     tEnd.frames      = [tEnd.frames,      tStart.frames];
     tEnd.x           = [tEnd.x,           tStart.x];
