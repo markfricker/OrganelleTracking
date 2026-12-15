@@ -7,6 +7,9 @@ function varargout = trackSyntheticData(scenario, varargin)
 %   [stack, xTrue]         = trackSyntheticData('streaming',   nT)
 %   stack                  = trackSyntheticData('gapped',      nT, gapStart, gapLen)
 %   stack                  = trackSyntheticData('shortAndLong')
+%   stack                  = trackSyntheticData('fusion',      nT, eventFrame)
+%   stack                  = trackSyntheticData('fission',     nT, eventFrame)
+%   stack                  = trackSyntheticData('vanish',      nT, eventFrame)
 %
 %   All stacks are [128 x 128 x nT] uint16.  Objects are 8x4 px filled
 %   ellipses (major axis horizontal, orientation = 0 deg).
@@ -24,6 +27,15 @@ function varargout = trackSyntheticData(scenario, varargin)
 %                   gapStart.  Requires extra arguments: nT, gapStart, gapLen.
 %   'shortAndLong'  Short track (frames 1-3) at (30,30) plus long track
 %                   (frames 1-10) at (90,90).  No nT argument needed.
+%   'fusion'        Two mitos at (54,64) and (74,64) (labels 1, 2) until
+%                   eventFrame-1; from eventFrame on one 16x4 mito at
+%                   (64,64) (label 1) with their summed area.  Defaults
+%                   nT = 12, eventFrame = 7.
+%   'fission'       The reverse: one 16x4 mito until eventFrame-1, two
+%                   8x4 mitos from eventFrame on.
+%   'vanish'        Control: two mitos as in 'fusion'; from eventFrame on
+%                   the one at (54,64) is gone and the other is unchanged
+%                   (an object lost, not fused: area is not conserved).
 %
 %   EXAMPLE
 %     stack = trackSyntheticData('streaming', 30);
@@ -109,10 +121,30 @@ function varargout = trackSyntheticData(scenario, varargin)
             end
             varargout = {stack};
 
+        case {'fusion', 'fission', 'vanish'}
+            nT         = getArg(varargin, 1, 12);
+            eventFrame = getArg(varargin, 2, 7);
+            stack      = makeStack(imSize, nT);
+            for t = 1:nT
+                before = t < eventFrame;
+                if strcmpi(scenario, 'fission'), before = ~before; end
+                f = blankFrame(imSize);
+                if before
+                    f = paintEllipse(f, 54, 64, 8, 4, 0, 1);
+                    f = paintEllipse(f, 74, 64, 8, 4, 0, 2);
+                elseif strcmpi(scenario, 'vanish')
+                    f = paintEllipse(f, 74, 64, 8, 4, 0, 1);
+                else
+                    f = paintEllipse(f, 64, 64, 16, 4, 0, 1);
+                end
+                stack(:,:,t) = f;
+            end
+            varargout = {stack};
+
         otherwise
             error('trackSyntheticData:unknownScenario', ...
-                'Unknown scenario ''%s''. Choose: stationary, two, drift, streaming, gapped, shortAndLong.', ...
-                scenario);
+                ['Unknown scenario ''%s''. Choose: stationary, two, drift, streaming, gapped, ' ...
+                 'shortAndLong, fusion, fission, vanish.'], scenario);
     end
 end
 

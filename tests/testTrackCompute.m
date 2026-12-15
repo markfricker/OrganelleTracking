@@ -318,6 +318,88 @@ classdef testTrackCompute < matlab.unittest.TestCase
             end
         end
 
+        function testGapClose_chainOfThreeSegments(tc)
+            % Two separate gaps: all three segments must end up in ONE
+            % track (the middle link used to be skipped depending on the
+            % order the LAP returned the assignments).
+            nT    = 16;
+            stack = testTrackCompute.gappedTrack(nT, 5, 1);
+            stack(:,:,11) = 0;
+            d = trackDetectionsExtract(stack, []);
+            p = testTrackCompute.defaultP();
+            p.gapMax = 2;
+            tracks = trackGapClose(trackLinkLAP(d, p), d, p);
+            tc.verifyNumElements(tracks, 1);
+            tc.verifyEqual([min(tracks.frames) max(tracks.frames)], [1 nT]);
+        end
+
+    end
+
+    % =====================================================================
+    %  Merge / split events (u-track style, p.useMergeSplit)
+    % =====================================================================
+    methods (Test)
+
+        function testMergeSplit_offByDefault(tc)
+            stack = trackSyntheticData('fusion');
+            d = trackDetectionsExtract(stack, []);
+            p = testTrackCompute.defaultP();
+            [~, ev] = trackGapClose(trackLinkLAP(d, p), d, p);
+            tc.verifyEmpty(ev);
+        end
+
+        function testMergeSplit_fusionGivesOneMerge(tc)
+            stack = trackSyntheticData('fusion', 12, 7);
+            d = trackDetectionsExtract(stack, []);
+            p = testTrackCompute.defaultP();
+            p.useMergeSplit = true;
+            [tracks, ev] = trackGapClose(trackLinkLAP(d, p), d, p);
+            tc.verifyNumElements(tracks, 2, 'merging must not join tracks');
+            tc.assertNumElements(ev, 1);
+            tc.verifyEqual(ev.type, 'merge');
+            tc.verifyEqual(ev.frame, 7);
+            ending  = tracks([tracks.id] == ev.track);
+            partner = tracks([tracks.id] == ev.partner);
+            tc.verifyEqual(max(ending.frames), 6);
+            tc.verifyEqual([min(partner.frames) max(partner.frames)], [1 12]);
+            tc.verifyEqual(ev.areaRatio, 1, 'AbsTol', 0.15);
+            tc.verifyEqual([ev.x ev.y], [64 64], 'AbsTol', 1);
+        end
+
+        function testMergeSplit_fissionGivesOneSplit(tc)
+            stack = trackSyntheticData('fission', 12, 7);
+            d = trackDetectionsExtract(stack, []);
+            p = testTrackCompute.defaultP();
+            p.useMergeSplit = true;
+            [tracks, ev] = trackGapClose(trackLinkLAP(d, p), d, p);
+            tc.verifyNumElements(tracks, 2);
+            tc.assertNumElements(ev, 1);
+            tc.verifyEqual(ev.type, 'split');
+            tc.verifyEqual(ev.frame, 7);
+            starting = tracks([tracks.id] == ev.track);
+            tc.verifyEqual(min(starting.frames), 7);
+        end
+
+        function testMergeSplit_vanishIsNotAMerge(tc)
+            % An object that disappears next to another (area not
+            % conserved) must not be reported as a fusion.
+            stack = trackSyntheticData('vanish', 12, 7);
+            d = trackDetectionsExtract(stack, []);
+            p = testTrackCompute.defaultP();
+            p.useMergeSplit = true;
+            [~, ev] = trackGapClose(trackLinkLAP(d, p), d, p);
+            tc.verifyEmpty(ev);
+        end
+
+        function testMergeSplit_trackComputeFourthOutput(tc)
+            stack = trackSyntheticData('fusion', 12, 7);
+            p = testTrackCompute.defaultP();
+            p.useMergeSplit = true;
+            [tracks, ~, ~, ev] = trackCompute(stack, p);
+            tc.assertNumElements(ev, 1);
+            tc.verifyTrue(all(ismember([ev.track ev.partner], [tracks.id])));
+        end
+
     end
 
     % =====================================================================

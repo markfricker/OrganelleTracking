@@ -1,7 +1,31 @@
-function tracks = trackGapClose(tracks, detections, p)
+function [tracks, events] = trackGapClose(tracks, detections, p)
 %TRACKGAPCLOSE  Second-pass LAP gap closing over track segment endpoints.
 %
 %   tracks = trackGapClose(tracks, detections, p)
+%   [tracks, events] = trackGapClose(tracks, detections, p)
+%
+%   With p.useMergeSplit = true the same LAP also offers u-track-style
+%   merge and split candidates (Jaqaman et al. 2008, Nat Methods 5:695): a
+%   segment END may join the MIDDLE of another track one frame later (the
+%   two objects fused), and a segment START may come from the MIDDLE of
+%   another track one frame earlier (a fragment budded off). Candidates are
+%   gated on distance to the partner object and on area conservation
+%   (p.mergeSplitAreaRange). Tracks are NOT joined by these events -- the
+%   ending/starting track keeps its own id -- they are reported in events:
+%     type         'merge' | 'split'
+%     frame        merge: first frame of the fused object;
+%                  split: first frame of the separate fragments
+%     track        id of the track that ends (merge) / starts (split)
+%     partner      id of the track that continues through the event
+%     x, y         partner centroid at the fused frame (merge) / the
+%                  parent frame (split), px
+%     areaRatio    merged / summed parts (merge), summed parts / parent (split)
+%     cost         LAP cost of the event
+%     trackLabel   label of the ending object at frame-1 (merge) / the
+%                  starting object at frame (split)
+%     partnerLabel label of the partner at the fused / parent frame
+%   Events whose track or partner is removed by p.minTrackLength are
+%   dropped. events is empty when p.useMergeSplit is false.
 %
 %   After frame-to-frame linking, track segments can be fragmented at
 %   frames where a mitochondrion is temporarily invisible (bleaching, brief
@@ -43,6 +67,9 @@ function tracks = trackGapClose(tracks, detections, p)
 %   segment is removed from the array.  Observations from the gap frames
 %   are interpolated linearly and flagged with labelID = 0.
 
+    events = struct('type', {}, 'frame', {}, 'track', {}, 'partner', {}, ...
+        'x', {}, 'y', {}, 'areaRatio', {}, 'cost', {}, ...
+        'trackLabel', {}, 'partnerLabel', {});
     if isempty(tracks)
         return
     end
@@ -111,24 +138,102 @@ function tracks = trackGapClose(tracks, detections, p)
         end
     end
 
+    % Merge / split candidates (u-track style, p.useMergeSplit). They join
+    % the same LAP as the gap closures, so an end competes between "the
+    % object continues as that later start" and "the object fused into
+    % that neighbouring track", and a start between "a reappearance" and
+    % "a fragment budded off that track".
+    %   merge: track e ends at frame f; track m has real observations at f
+    %          and f+1. Column = middle point (m, f+1).
+    %   split: track s starts at frame f; track m has real observations at
+    %          f-1 and f. Row = middle point (m, f-1).
+    % Gate: distance from e's predicted position (or s's first position)
+    % to m's centroid, minus half m's major axis (so landing anywhere on
+    % the fused/parent object costs ~0), must be <= maxDisplacement.
+    % Area conservation: r = merged area / summed parts (merge) or summed
+    % parts / parent area (split) must lie in p.mergeSplitAreaRange.
+    % Cost = wDisp*(dEff/maxDisp)^2 * (r if r>1, else 1/r^2) -- the
+    % u-track intensity-ratio penalty, applied to area.
+    mrgE = zeros(0,1); mrgM = zeros(0,1); mrgObs = zeros(0,1); mrgCost = zeros(0,1); mrgR = zeros(0,1);
+    splS = zeros(0,1); splM = zeros(0,1); splObs = zeros(0,1); splCost = zeros(0,1); splR = zeros(0,1);
+    if getf(p, 'useMergeSplit', false)
+        [mrgE, mrgM, mrgObs, mrgCost, mrgR, splS, splM, splObs, splCost, splR] = ...
+            mergeSplitCandidates(tracks, p);
+    end
+
     % Solve the LAP only over tracks that actually have >=1 candidate.
-    if isempty(candE)
-        assignments = zeros(0, 2);
-    else
-        activeE = unique(candE);
-        activeS = unique(candS);
+    % Rows: [active ends; split-source middle points]
+    % Cols: [active starts; merge-target middle points]
+    % Middle-point rows/cols are keyed (track, obs) and may receive at most
+    % one event each, as in u-track.
+    assignments = zeros(0, 2);
+    pendingEv = zeros(0, 6);   % [isMerge, trackIdx, partnerIdx, obsIdxInPartner, cost, ratio]
+    if ~isempty(candE) || ~isempty(mrgE) || ~isempty(splS)
+        activeE = unique([candE; mrgE]);
+        activeS = unique([candS; splS]);
         eIdx = zeros(nTracks, 1); eIdx(activeE) = 1:numel(activeE);
         sIdx = zeros(nTracks, 1); sIdx(activeS) = 1:numel(activeS);
 
-        cost = inf(numel(activeE), numel(activeS));
-        linIdx = sub2ind(size(cost), eIdx(candE), sIdx(candS));
-        cost(linIdx) = candCost;
+        [mKey, ~, mCol] = unique([mrgM, mrgObs], 'rows');   % merge-target middle points
+        [sKey, ~, sRow] = unique([splM, splObs], 'rows');   % split-source middle points
+        nE = numel(activeE); nS = numel(activeS);
+        nMk = size(mKey, 1); nSk = size(sKey, 1);
 
-        [assignSub, ~, ~] = assignDetectionsToTracks(cost, p.costNonAssignment);
-        assignments = [activeE(assignSub(:,1)), activeS(assignSub(:,2))];
+        cost = inf(nE + nSk, nS + nMk);
+        if ~isempty(candE)
+            cost(sub2ind(size(cost), eIdx(candE), sIdx(candS))) = candCost;
+        end
+        if ~isempty(mrgE)
+            cost(sub2ind(size(cost), eIdx(mrgE), nS + mCol(:))) = mrgCost;
+        end
+        if ~isempty(splS)
+            cost(sub2ind(size(cost), nE + sRow(:), sIdx(splS))) = splCost;
+        end
+
+        assignSub = solveByBlocks(cost, p.costNonAssignment);
+        for r = 1:size(assignSub, 1)
+            i = assignSub(r, 1); j = assignSub(r, 2);
+            if i <= nE && j <= nS
+                assignments(end+1, :) = [activeE(i), activeS(j)]; %#ok<AGROW>
+            elseif i <= nE                       % end -> middle point: merge
+                k = find(mrgE == activeE(i) & mCol(:) == j - nS, 1);
+                pendingEv(end+1, :) = [1, mrgE(k), mrgM(k), mrgObs(k), mrgCost(k), mrgR(k)]; %#ok<AGROW>
+            else                                 % middle point -> start: split
+                k = find(splS == activeS(j) & sRow(:) == i - nE, 1);
+                pendingEv(end+1, :) = [0, splS(k), splM(k), splObs(k), splCost(k), splR(k)]; %#ok<AGROW>
+            end
+        end
+    end
+
+    % Record events against the segments as they are now (positions and
+    % labels), resolved to final track ids after the gap-closing merges.
+    for r = 1:size(pendingEv, 1)
+        a = pendingEv(r, 2); m = pendingEv(r, 3); o = pendingEv(r, 4);
+        if pendingEv(r, 1)
+            typ = 'merge';
+            fr  = tracks(m).frames(o);                  % first frame of the fused object
+            lab = tracks(a).labelID(end);               % at frame-1
+        else
+            typ = 'split';
+            fr  = tracks(m).frames(o) + 1;              % first frame of the fragments
+            lab = tracks(a).labelID(1);                 % at frame
+        end
+        % track / partner hold segment indices until resolved to ids below
+        events(end+1) = struct('type', typ, 'frame', fr, 'track', a, 'partner', m, ...
+            'x', tracks(m).x(o), 'y', tracks(m).y(o), ...
+            'areaRatio', pendingEv(r, 6), 'cost', pendingEv(r, 5), ...
+            'trackLabel', double(lab), 'partnerLabel', double(tracks(m).labelID(o))); %#ok<AGROW>
     end
 
     % Merge matched pairs (earlier segment absorbs later segment).
+    % Process the latest links first so a chain e1 -> e2 -> e3 resolves
+    % fully: e2 absorbs e3 before e1 absorbs e2. (In arbitrary order the
+    % (e2, e3) link was skipped once e2 had been absorbed.)
+    if ~isempty(assignments)
+        [~, ord] = sort(endFrames(assignments(:, 1)), 'descend');
+        assignments = assignments(ord, :);
+    end
+    owner = (1:nTracks)';      % segment index -> segment that absorbed it
     toDelete = false(nTracks, 1);
     for r = 1:size(assignments, 1)
         e = assignments(r, 1);   % end track (earlier)
@@ -146,13 +251,134 @@ function tracks = trackGapClose(tracks, detections, p)
             gapVx, gapVy, tracks(s));
 
         toDelete(s) = true;
+        owner(s) = e;
+    end
+
+    % Resolve event segment indices to the final track ids (follow the
+    % absorption chain to its root).
+    for r = 1:numel(events)
+        events(r).track   = tracks(rootOf(owner, events(r).track)).id;
+        events(r).partner = tracks(rootOf(owner, events(r).partner)).id;
     end
 
     tracks(toDelete) = [];
 
-    % Filter by minimum track length.
+    % Filter by minimum track length. Events whose track or partner is
+    % filtered out are dropped with it.
     lengths = arrayfun(@(t) numel(t.frames), tracks);
     tracks(lengths < p.minTrackLength) = [];
+    if ~isempty(events)
+        keepIds = [tracks.id];
+        events = events(ismember([events.track], keepIds) & ismember([events.partner], keepIds));
+        [~, ord] = sort([events.frame]);
+        events = events(ord);
+    end
+end
+
+% -------------------------------------------------------------------------
+
+function assignSub = solveByBlocks(cost, costNonAssignment)
+    % Solve the LAP separately on each connected block of finite costs.
+    % Rows/cols in different blocks never compete, so this gives the same
+    % assignment as one solve, while the Hungarian solver (cubic in the
+    % padded matrix size, and blind to sparsity) only sees small blocks.
+    [nR, nC] = size(cost);
+    [ri, ci] = find(isfinite(cost));
+    if isempty(ri)
+        assignSub = zeros(0, 2);
+        return
+    end
+    G = graph(ri, nR + ci, [], nR + nC);
+    comp = conncomp(G);
+    blocks = unique(comp(unique([ri; nR + ci])));
+    assignSub = zeros(0, 2);
+    for b = blocks
+        rr = find(comp(1:nR) == b);
+        cc = find(comp(nR+1:end) == b);
+        if isempty(rr) || isempty(cc), continue, end
+        a = assignDetectionsToTracks(cost(rr, cc), costNonAssignment);
+        assignSub = [assignSub; rr(a(:,1))', cc(a(:,2))']; %#ok<AGROW>
+    end
+end
+
+function i = rootOf(owner, i)
+    while owner(i) ~= i
+        i = owner(i);
+    end
+end
+
+function v = getf(s, field, default)
+    if isfield(s, field) && ~isempty(s.(field)), v = s.(field); else, v = default; end
+end
+
+function [mrgE, mrgM, mrgObs, mrgCost, mrgR, splS, splM, splObs, splCost, splR] = ...
+        mergeSplitCandidates(tracks, p)
+    % Candidate merge (end -> middle point) and split (middle point ->
+    % start) pairs; see the comment at the call site.
+    maxDisp = p.maxDisplacement;
+    rng     = getf(p, 'mergeSplitAreaRange', [0.6 1.6]);
+    nTracks = numel(tracks);
+
+    % Index real (non-interpolated) observations by frame: [track obs].
+    nObs = arrayfun(@(t) numel(t.frames), tracks);
+    obsTrack = repelem((1:nTracks)', nObs(:));
+    obsIdx   = cell2mat(arrayfun(@(n) (1:n)', nObs(:), 'UniformOutput', false));
+    obsFrame = [tracks.frames]';
+    obsLabel = double([tracks.labelID]');
+    isReal   = obsLabel > 0;
+    maxFrame = max(obsFrame);
+    byFrame  = accumarray(obsFrame(isReal), find(isReal), [maxFrame 1], @(v) {v}, {zeros(0,1)});
+    obsX = [tracks.x]'; obsY = [tracks.y]';
+    obsA = [tracks.area]'; obsMaj = [tracks.majorAxis]';
+
+    mrgE = zeros(0,1); mrgM = mrgE; mrgObs = mrgE; mrgCost = mrgE; mrgR = mrgE;
+    splS = mrgE; splM = mrgE; splObs = mrgE; splCost = mrgE; splR = mrgE;
+
+    for a = 1:nTracks
+        t = tracks(a);
+        % ---- merge: a ends at f, fuses into m at f+1 ----
+        f = t.frames(end);
+        if f < maxFrame && t.labelID(end) > 0
+            vx = t.vx(end); vy = t.vy(end);
+            if isnan(vx), vx = 0; end
+            if isnan(vy), vy = 0; end
+            for g = byFrame{f + 1}'
+                m = obsTrack(g); o = obsIdx(g);
+                if m == a || o < 2 || tracks(m).frames(o-1) ~= f || tracks(m).labelID(o-1) == 0
+                    continue
+                end
+                dEff = max(0, hypot(obsX(g) - (t.x(end) + vx), obsY(g) - (t.y(end) + vy)) - obsMaj(g)/2);
+                if dEff > maxDisp, continue, end
+                r = obsA(g) / (tracks(m).area(o-1) + t.area(end));
+                if r < rng(1) || r > rng(2), continue, end
+                mrgE(end+1,1) = a; mrgM(end+1,1) = m; mrgObs(end+1,1) = o; %#ok<AGROW>
+                mrgCost(end+1,1) = costOf(p, dEff, maxDisp, r);                 %#ok<AGROW>
+                mrgR(end+1,1) = r;                                              %#ok<AGROW>
+            end
+        end
+        % ---- split: a starts at f, budded off m (present at f-1 and f) ----
+        f = t.frames(1);
+        if f > 1 && t.labelID(1) > 0
+            for g = byFrame{f - 1}'
+                m = obsTrack(g); o = obsIdx(g);
+                if m == a || o == nObs(m) || tracks(m).frames(o+1) ~= f || tracks(m).labelID(o+1) == 0
+                    continue
+                end
+                dEff = max(0, hypot(t.x(1) - obsX(g), t.y(1) - obsY(g)) - obsMaj(g)/2);
+                if dEff > maxDisp, continue, end
+                r = (tracks(m).area(o+1) + t.area(1)) / obsA(g);
+                if r < rng(1) || r > rng(2), continue, end
+                splS(end+1,1) = a; splM(end+1,1) = m; splObs(end+1,1) = o; %#ok<AGROW>
+                splCost(end+1,1) = costOf(p, dEff, maxDisp, r);                 %#ok<AGROW>
+                splR(end+1,1) = r;                                              %#ok<AGROW>
+            end
+        end
+    end
+end
+
+function c = costOf(p, dEff, maxDisp, r)
+    if r >= 1, pen = r; else, pen = 1 / r^2; end
+    c = max(p.wDisp, eps) * (dEff / maxDisp)^2 * pen + eps;
 end
 
 % -------------------------------------------------------------------------

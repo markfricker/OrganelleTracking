@@ -1,7 +1,10 @@
-function [tracks, mergeInfo, labelStack] = trackCompute(labelStack, p)
+function [tracks, mergeInfo, labelStack, events] = trackCompute(labelStack, p)
 %TRACKCOMPUTE  Top-level organelle tracking from a segmented label stack.
 %   Third output labelStack is the (possibly merge-resolved) label stack —
 %   identical to the input unless p.resolveMerges split fused blobs.
+%   Fourth output events lists merge (fusion) and split (fission) events
+%   found by the gap-closing LAP when p.useMergeSplit is true (see
+%   trackGapClose for the fields); empty otherwise.
 %
 %   tracks = trackCompute(labelStack, p)
 %
@@ -63,6 +66,9 @@ function [tracks, mergeInfo, labelStack] = trackCompute(labelStack, p)
     figure(wb);    % bring waitbar to front (App Designer uifigure otherwise covers it)
 
     tracks = struct([]);
+    events = struct('type', {}, 'frame', {}, 'track', {}, 'partner', {}, ...
+        'x', {}, 'y', {}, 'areaRatio', {}, 'cost', {}, ...
+        'trackLabel', {}, 'partnerLabel', {});
     mergeInfo = struct('nSplit', 0, 'frames', [], ...
         'splits', struct('frame', {}, 'hostLabel', {}, 'newLabel', {}, ...
                          'pHidden', {}, 'pHost', {}));
@@ -89,7 +95,7 @@ function [tracks, mergeInfo, labelStack] = trackCompute(labelStack, p)
 
         %% 3. Gap closing (0.88 -> 0.96).
         waitbar(0.88, wb, sprintf('Closing gaps across %d segments...', numel(tracks)));
-        tracks = trackGapClose(tracks, detections, p);
+        [tracks, events] = trackGapClose(tracks, detections, p);
 
         if isempty(tracks)
             waitbar(1, wb, 'Done -- no tracks survived filtering.');
@@ -116,7 +122,7 @@ function [tracks, mergeInfo, labelStack] = trackCompute(labelStack, p)
                     tracks = trackLinkLAP(detections, p, wb, 0.97, 0.985);
                     confirmedKeys = [];
                 end
-                tracks = trackGapClose(tracks, detections, p);
+                [tracks, events] = trackGapClose(tracks, detections, p);
                 if ~isempty(confirmedKeys)
                     tracks = applyConfirmedField(tracks, confirmedKeys);
                 end

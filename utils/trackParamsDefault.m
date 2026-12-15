@@ -60,6 +60,15 @@ function p = trackParamsDefault()
 %   gapMax         Maximum missing frames that can be bridged.
 %   gapCostScale   Cost multiplier per missing frame.
 %
+%   Merging and splitting (u-track style, solved in the gap-closing LAP)
+%   -----------------------------------------------------------------
+%   useMergeSplit        Offer end->middle (merge/fusion) and middle->start
+%                        (split/fission) candidates; events are returned
+%                        as trackCompute's 4th output. Tracks keep their
+%                        own ids either way.
+%   mergeSplitAreaRange  [lo hi] allowed area ratio, merged / summed parts
+%                        (merge) or summed parts / parent (split).
+%
 %   Post-filter
 %   -----------
 %   minTrackLength  Tracks shorter than this (frames) are discarded.
@@ -98,6 +107,9 @@ p.velocityMinFrames = 2;
 
 p.gapMax            = 3;
 p.gapCostScale      = 1.5;
+
+p.useMergeSplit       = false;
+p.mergeSplitAreaRange = [0.6 1.6];
 
 p.minTrackLength    = 5;
 
