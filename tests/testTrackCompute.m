@@ -403,6 +403,125 @@ classdef testTrackCompute < matlab.unittest.TestCase
     end
 
     % =====================================================================
+    %  Per-link confidence (trackLinkConfidence)
+    % =====================================================================
+    methods (Test)
+
+        function testLinkConfidence_stationaryIsCertain(tc)
+            stack = trackSyntheticData('two', 10);
+            p = testTrackCompute.defaultP();
+            tracks = trackCompute(stack, p);
+            [tracks, s] = trackLinkConfidence(tracks, stack, p);
+            tc.verifyEqual(s.nLinks, 18);
+            tc.verifyEqual(s.nTier, [18 0 0 0]);
+            for i = 1:numel(tracks)
+                tc.verifyEqual(tracks(i).linkTier(1), 0, 'first observation has no link');
+                tc.verifyTrue(isnan(tracks(i).linkConfidence(1)));
+                % pass 2: the other object is locked by its own certain
+                % links, so nothing competes -> margin 1
+                tc.verifyEqual(tracks(i).linkConfidence(2:end), ones(1,9), 'AbsTol', 1e-9);
+                tc.verifyTrue(all(tracks(i).linkTouching(2:end)));
+                tc.verifyEqual(tracks(i).linkOverlap(2:end), ones(1,9), 'AbsTol', 1e-9);
+            end
+        end
+
+        function testLinkConfidence_slowDriftTouches(tc)
+            stack = trackSyntheticData('drift', 10);   % 2 px/frame, 16 px long
+            tracks = trackCompute(stack, testTrackCompute.defaultP());
+            [tracks, s] = trackLinkConfidence(tracks, stack, []);
+            tc.verifyEqual(s.nTier(1), 9);
+            tc.verifyLessThan(tracks(1).linkOverlap(2:end), 1);
+        end
+
+        function testLinkConfidence_fastObjectIsMovingTier(tc)
+            % 20 px/frame steps of a 16 px long object: consecutive
+            % objects never touch ('streaming' steps 15 px and still does)
+            sz = testTrackCompute.ImSize;
+            nT = 6;
+            [xx, yy] = meshgrid(1:sz(2), 1:sz(1));
+            stack = zeros([sz nT], 'uint16');
+            for t = 1:nT
+                f = zeros(sz, 'uint16');
+                f(((xx - (10 + 20*(t-1)))/8).^2 + ((yy - 64)/4).^2 <= 1) = 1;
+                stack(:,:,t) = f;
+            end
+            p = testTrackCompute.defaultP();
+            p.maxDisplacement = 30;
+            tracks = trackCompute(stack, p);
+            tc.assertNumElements(tracks, 1);
+            tr = trackLinkConfidence(tracks, stack, p);
+            tc.verifyEqual(tr.linkTier(2:end), 2 * ones(1,nT-1));
+            tc.verifyFalse(any(tr.linkTouching(2:end)));
+            tc.verifyEqual(tr.linkConfidence(2:end), 0.75 * ones(1,nT-1), 'AbsTol', 1e-9, ...
+                'no competitor: margin 1 x non-touching weight');
+        end
+
+        function testLinkConfidence_competitorMakesAmbiguous(tc)
+            % Hand-built: one object at frame 1, two candidates at frame 2;
+            % the track takes the nearer, but the other is within 2x
+            sz = testTrackCompute.ImSize;
+            stack = zeros([sz 2], 'uint16');
+            [xx, yy] = meshgrid(1:sz(2), 1:sz(1));
+            ell = @(cx, cy) ((xx - cx)/8).^2 + ((yy - cy)/4).^2 <= 1;
+            f1 = zeros(sz, 'uint16'); f1(ell(40,64)) = 1;
+            f2 = zeros(sz, 'uint16'); f2(ell(58,64)) = 1; f2(ell(60,84)) = 2;
+            stack(:,:,1) = f1; stack(:,:,2) = f2;
+            tr = struct('id', 1, 'frames', [1 2], 'x', [40 58], 'y', [64 64], 'labelID', [1 1]);
+            tr = trackLinkConfidence(tr, stack, []);
+            tc.verifyEqual(tr.linkTier(2), 3);
+            tc.verifyFalse(tr.linkTouching(2));
+            tc.verifyEqual(tr.linkPredError(2), 18, 'AbsTol', 1e-9);
+            tc.verifyEqual(tr.linkAltDist(2), hypot(20, 20), 'AbsTol', 0.1);
+            tc.verifyLessThan(tr.linkConfidence(2), 0.3);
+        end
+
+        function testLinkConfidence_lockedStationaryNoLongerCompetes(tc)
+            % A fast object (20 px steps) passes a stationary one 28 px
+            % from its predictions. Pass 1: ambiguous. Pass 2: the
+            % stationary object is the destination of its own certain
+            % link, so it no longer competes -> tier 2.
+            sz = testTrackCompute.ImSize;
+            [xx, yy] = meshgrid(1:sz(2), 1:sz(1));
+            ell = @(cx, cy) ((xx - cx)/8).^2 + ((yy - cy)/4).^2 <= 1;
+            stack = zeros([sz 3], 'uint16');
+            xs = [20 40 60];
+            for t = 1:3
+                f = zeros(sz, 'uint16');
+                f(ell(xs(t), 64)) = 1;
+                f(ell(30, 90)) = 2;
+                stack(:,:,t) = f;
+            end
+            tr = struct('id', {1, 2}, 'frames', {1:3, 1:3}, 'x', {xs, [30 30 30]}, ...
+                'y', {[64 64 64], [90 90 90]}, 'labelID', {[1 1 1], [2 2 2]});
+            [out, s] = trackLinkConfidence(tr, stack, []);
+            tc.verifyEqual(s.nTierFirstPass, [2 0 2 0]);
+            tc.verifyEqual(s.nTier, [2 2 0 0]);
+            tc.verifyEqual(out(1).linkTier(2:3), [2 2]);
+            tc.verifyEqual(out(2).linkTier(2:3), [1 1]);
+            p.linkExcludeLocked = false;
+            [~, s1] = trackLinkConfidence(tr, stack, p);
+            tc.verifyEqual(s1.nTier, [2 0 2 0], 'one pass when locking is off');
+        end
+
+        function testLinkConfidence_gapClosedLinkIsTier4(tc)
+            stack = trackSyntheticData('gapped', 20, 6, 2);
+            p = testTrackCompute.defaultP();
+            p.gapMax = 2;
+            tracks = trackCompute(stack, p);
+            tc.assertNumElements(tracks, 1);
+            [tr, s] = trackLinkConfidence(tracks, stack, p);
+            % gap closing fills the 2 missing frames with interpolated
+            % positions (labelID 0): the 3 links touching them are tier 4
+            gapLink = [false, tr.labelID(2:end) == 0 | tr.labelID(1:end-1) == 0];
+            tc.verifyEqual(nnz(gapLink), 3);
+            tc.verifyEqual(tr.linkTier(gapLink), 4 * ones(1,3));
+            tc.verifyEqual(s.nTier(4), 3);
+            tc.verifyEqual(s.nTier(1), 19 - 3);
+        end
+
+    end
+
+    % =====================================================================
     %  trackCompute  (full pipeline)
     % =====================================================================
     methods (Test)
