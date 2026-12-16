@@ -550,6 +550,38 @@ classdef testTrackCompute < matlab.unittest.TestCase
                 'vx', {nan(1,nT), nan(1,nT)}, 'vy', {nan(1,nT), nan(1,nT)}, ...
                 'orientation', {zeros(1,nT), zeros(1,nT)});
         end
+
+        function [stack, sx] = streamThroughStatic(step)
+            % a stream (semi-axes 5 x 3) moving step px/frame along y = 64
+            % over a static object at (50,64); with step 12 they are ONE
+            % object at frame 4 and separate otherwise
+            if nargin < 1, step = 12; end
+            sz = testTrackCompute.ImSize;
+            [xx, yy] = meshgrid(1:sz(2), 1:sz(1));
+            ell = @(cx, cy) ((xx - cx)/5).^2 + ((yy - cy)/3).^2 <= 1;
+            nT = 7;
+            sx = 50 + step * ((1:nT) - 4);
+            if step < 12, sx = 20 + step * (1:nT); end   % slow: never reaches it
+            stack = zeros([sz nT], 'uint16');
+            for t = 1:nT
+                stack(:,:,t) = uint16(bwlabel(ell(sx(t), 64) | ell(50, 64)));
+            end
+        end
+
+        function t = trackFromDetections(det, frames, labels, id)
+            % a track through the given (frame, label) detections, with the
+            % linker's fields
+            f = {'x','y','area','majorAxis','minorAxis','aspectRatio','orientation','eccentricity'};
+            t = struct('id', id, 'frames', frames);
+            for k = 1:numel(f)
+                t.(f{k}) = arrayfun(@(q) det{frames(q)}.(f{k})(det{frames(q)}.labelID == labels(q)), 1:numel(frames));
+            end
+            t.labelID = uint16(labels);
+            t.vx = [NaN diff(t.x)]; t.vy = [NaN diff(t.y)];
+            t.speed = hypot(t.vx, t.vy);
+            t = orderfields(t, {'id','frames','x','y','vx','vy','speed','area','majorAxis', ...
+                'minorAxis','aspectRatio','orientation','eccentricity','labelID'});
+        end
     end
 
     methods (Test)
@@ -580,6 +612,79 @@ classdef testTrackCompute < matlab.unittest.TestCase
             tc.verifyEqual(sort(arrayfun(@(t) t.labelID(4), tr)), [1 2]);
             t1 = tr(arrayfun(@(t) t.labelID(1) == 1, tr));
             tc.verifyEqual(t1.labelID, [1 1 1 2 2 2]);
+        end
+
+        function testBridgeFused_trackCompute(tc)
+            % stream crosses a static object, one object at frame 4
+            [stack, sx] = testTrackCompute.streamThroughStatic();
+            p = testTrackCompute.defaultP();
+            p.maxDisplacement = 20; p.gapMax = 0;
+            p.useFusedBridge = true;
+            [tr, ~, ~, ev] = trackCompute(stack, p);
+            tc.assertNumElements(tr, 2);
+            tc.verifyEqual(tr(1).frames, 1:7); tc.verifyEqual(tr(2).frames, 1:7);
+            isStream = arrayfun(@(t) t.x(end) - t.x(1) > 30, tr);
+            tc.assertEqual(nnz(isStream), 1);
+            S = tr(isStream); B = tr(~isStream);
+            tc.verifyEqual(S.labelID(4), zeros(1, 'like', S.labelID(4)), 'stream interpolated in the fused frame');
+            tc.verifyEqual(S.x, sx, 'AbsTol', 0.5);
+            tc.verifyTrue(all(B.labelID > 0), 'static track keeps the fused object');
+            tc.verifyEqual(B.x, 50 * ones(1,7), 'AbsTol', 6);
+            tc.assertNumElements(ev, 2);
+            tc.verifyEqual({ev.type}, {'merge', 'split'});
+            tc.verifyEqual([ev.frame], [4 5]);
+            tc.verifyEqual([ev.track], [S.id S.id]);
+            tc.verifyEqual([ev.partner], [B.id B.id]);
+            % off by default: no events, the stream does not cross
+            p.useFusedBridge = false;
+            [tr0, ~, ~, ev0] = trackCompute(stack, p);
+            tc.verifyEmpty(ev0);
+            tc.verifyGreaterThan(numel(tr0), 2);
+        end
+
+        function testBridgeFused_bothShapes(tc)
+            % the two wrong shapes, built by hand, give the same answer
+            [stack, sx] = testTrackCompute.streamThroughStatic();
+            p = testTrackCompute.defaultP();
+            p.maxDisplacement = 20;
+            det = trackDetectionsExtract(stack, p);
+            lab = @(t, x) det{t}.labelID(find(abs(det{t}.x - x) < 3, 1));
+            sLab = arrayfun(@(t) lab(t, sx(t)), 1:7);
+            bLab = arrayfun(@(t) lab(t, 50), 1:7);   % frame 4: the fused object
+            mk = @(fr, labs, id) testTrackCompute.trackFromDetections(det, fr, labs, id);
+            % (a) stream runs through the fused object; static track broken
+            A = [mk(1:7, sLab, 1), mk(1:3, bLab(1:3), 2), mk(5:7, bLab(5:7), 3)];
+            % (b) static keeps it; stream ends and restarts
+            Bs = [mk(1:7, bLab, 1), mk(1:3, sLab(1:3), 2), mk(5:7, sLab(5:7), 3)];
+            for shape = {A, Bs}
+                [tr, ev, info] = trackBridgeFused(shape{1}, stack, p);
+                tc.verifyEqual(info.nThrough + info.nAround, 1);
+                tc.assertNumElements(tr, 2);
+                isStream = arrayfun(@(t) t.x(end) - t.x(1) > 30, tr);
+                S = tr(isStream); B = tr(~isStream);
+                tc.verifyEqual(S.frames, 1:7);
+                tc.verifyEqual(double(S.labelID), [sLab(1:3) 0 sLab(5:7)]);
+                tc.verifyEqual(double(B.labelID), bLab);
+                tc.verifyEqual({ev.type}, {'merge', 'split'});
+                tc.verifyEqual(ev(1).trackKey, [3 sLab(3)]);
+                tc.verifyEqual(ev(1).partnerKey, [4 bLab(4)]);
+                tc.verifyEqual(ev(2).trackKey, [5 sLab(5)]);
+                % the stream lies exactly on the static object at frame 4:
+                % fused area = one object = half the two parts
+                tc.verifyEqual(ev(1).areaRatio, 0.5, 'AbsTol', 0.05);
+            end
+        end
+
+        function testBridgeFused_slowNeighbourNotBridged(tc)
+            % a slow object beside a static one is not a stream: untouched
+            [stack, ~] = testTrackCompute.streamThroughStatic(2);
+            p = testTrackCompute.defaultP();
+            p.maxDisplacement = 20;
+            tr0 = trackLinkLAP(trackDetectionsExtract(stack, p), p);
+            [tr, ev, info] = trackBridgeFused(tr0, stack, p);
+            tc.verifyEqual(info.nThrough + info.nAround, 0);
+            tc.verifyEmpty(ev);
+            tc.verifyEqual(numel(tr), numel(tr0));
         end
 
         function testRelinkTiered_clearTracksUntouched(tc)

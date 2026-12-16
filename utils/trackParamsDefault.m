@@ -64,6 +64,17 @@ function p = trackParamsDefault()
 %                     are spoken for.
 %   relinkIterations  Rounds of score -> cut -> re-join at most.
 %
+%   Fused-frame bridge (trackBridgeFused)
+%   -------------------------------------
+%   useFusedBridge          A fast object passing over a static one and
+%                           segmented with it as one object: carry the
+%                           stream across those frames (interpolated,
+%                           merge + split events), give the fused objects
+%                           to the static track.
+%   bridgeMaxFrames         Longest fused run bridged (frames).
+%   bridgeMinSpeedFraction  The stream's net speed across the run must be
+%                           at least this x maxDisplacement per frame.
+%
 %   Gap closing
 %   -----------
 %   gapMax         Maximum missing frames that can be bridged.
@@ -116,6 +127,10 @@ p.velocityMinFrames = 2;
 
 p.useTieredRelink   = false;
 p.relinkIterations  = 3;
+
+p.useFusedBridge         = false;
+p.bridgeMaxFrames        = 2;
+p.bridgeMinSpeedFraction = 0.15;
 
 p.gapMax            = 3;
 p.gapCostScale      = 1.5;

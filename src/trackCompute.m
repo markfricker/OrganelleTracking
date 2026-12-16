@@ -13,6 +13,10 @@ function [tracks, mergeInfo, labelStack, events] = trackCompute(labelStack, p)
 %     2. trackLinkLAP            - frame-to-frame LAP linking       (40-90%)
 %     2b. trackRelinkTiered      - optional (p.useTieredRelink): ambiguous
 %                                  links cut and re-decided from both sides
+%     2c. trackBridgeFused       - optional (p.useFusedBridge): a stream
+%                                  fused with a static object for a frame
+%                                  or two is carried across (merge + split
+%                                  events); fused objects go to the static
 %     3. trackGapClose           - second-pass global gap closing   (90-100%)
 %
 %   A waitbar with a Cancel button is shown for the duration.  Cancelling
@@ -102,9 +106,19 @@ function [tracks, mergeInfo, labelStack, events] = trackCompute(labelStack, p)
             tracks = trackRelinkTiered(tracks, labelStack, p);
         end
 
+        %% 2c. Fused-frame bridge (optional): a stream that fused with a
+        %% static object for a frame or two is carried across, the fused
+        %% objects go to the static track (trackBridgeFused).
+        bridgeEvents = [];
+        if getf(p, 'useFusedBridge', false)
+            waitbar(0.87, wb, 'Bridging streams across fused frames...');
+            [tracks, bridgeEvents] = trackBridgeFused(tracks, labelStack, p);
+        end
+
         %% 3. Gap closing (0.88 -> 0.96).
         waitbar(0.88, wb, sprintf('Closing gaps across %d segments...', numel(tracks)));
         [tracks, events] = trackGapClose(tracks, detections, p);
+        events = addBridgeEvents(events, bridgeEvents, tracks);
 
         if isempty(tracks)
             waitbar(1, wb, 'Done -- no tracks survived filtering.');
@@ -134,7 +148,12 @@ function [tracks, mergeInfo, labelStack, events] = trackCompute(labelStack, p)
                 if getf(p, 'useTieredRelink', false)
                     tracks = trackRelinkTiered(tracks, labelStack, p);
                 end
+                bridgeEvents = [];
+                if getf(p, 'useFusedBridge', false)
+                    [tracks, bridgeEvents] = trackBridgeFused(tracks, labelStack, p);
+                end
                 [tracks, events] = trackGapClose(tracks, detections, p);
+                events = addBridgeEvents(events, bridgeEvents, tracks);
                 if ~isempty(confirmedKeys)
                     tracks = applyConfirmedField(tracks, confirmedKeys);
                 end
@@ -179,6 +198,42 @@ end
 
 function v = getf(s, field, default)
     if isfield(s, field) && ~isempty(s.(field)), v = s.(field); else, v = default; end
+end
+
+function events = addBridgeEvents(events, bEv, tracks)
+    % Fused-frame bridge events name their tracks by one observation each
+    % ([frame label]); after gap closing has merged and filtered tracks,
+    % give them the final track ids. Events whose track or partner was
+    % filtered out are dropped, as trackGapClose drops its own.
+    if isempty(bEv) || isempty(tracks)
+        return
+    end
+    obs = zeros(0, 3);   % [frame label trackId]
+    for i = 1:numel(tracks)
+        k = tracks(i).labelID > 0;
+        obs = [obs; tracks(i).frames(k)', double(tracks(i).labelID(k))', ...
+            repmat(tracks(i).id, nnz(k), 1)]; %#ok<AGROW>
+    end
+    idOf = @(key) obs(obs(:,1) == key(1) & obs(:,2) == key(2), 3);
+    keep = false(1, numel(bEv));
+    for r = 1:numel(bEv)
+        a = idOf(bEv(r).trackKey); b = idOf(bEv(r).partnerKey);
+        if isscalar(a) && isscalar(b) && a ~= b
+            bEv(r).track = a; bEv(r).partner = b;
+            keep(r) = true;
+        end
+    end
+    bEv = rmfield(bEv(keep), {'trackKey', 'partnerKey'});
+    if isempty(bEv)
+        return
+    end
+    if isempty(events)
+        events = bEv;
+    else
+        events = [events(:)', bEv(:)'];
+    end
+    [~, ord] = sort([events.frame]);
+    events = events(ord);
 end
 
 function p = mergeDefaults(p)
