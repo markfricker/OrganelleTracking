@@ -55,6 +55,15 @@ function p = trackParamsDefault()
 %   velocityAlpha      EMA weight for velocity update (0=instant, 1=frozen).
 %   velocityMinFrames  Frames before velocity prediction is trusted.
 %
+%   Tiered re-linking (trackRelinkTiered)
+%   -------------------------------------
+%   useTieredRelink   After frame-to-frame linking, cut the tracks at their
+%                     ambiguous (tier 3, trackLinkConfidence) links and
+%                     re-join the pieces with forward + backward prediction
+%                     from their clean velocities; objects inside a piece
+%                     are spoken for.
+%   relinkIterations  Rounds of score -> cut -> re-join at most.
+%
 %   Gap closing
 %   -----------
 %   gapMax         Maximum missing frames that can be bridged.
@@ -104,6 +113,9 @@ p.mergeMinSeedSep   = 4;      % px; min geodesic seed separation to attempt a me
 
 p.velocityAlpha     = 0.7;
 p.velocityMinFrames = 2;
+
+p.useTieredRelink   = false;
+p.relinkIterations  = 3;
 
 p.gapMax            = 3;
 p.gapCostScale      = 1.5;

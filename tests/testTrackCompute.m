@@ -522,6 +522,82 @@ classdef testTrackCompute < matlab.unittest.TestCase
     end
 
     % =====================================================================
+    %  Tiered re-linking (trackRelinkTiered)
+    % =====================================================================
+    methods (Static, Access = private)
+        function [stack, wrong] = streamStealsStatic()
+            % A fast object (label 1, 10 px/frame along y = 64) passes a
+            % static one (label 2 at (48,76)). The track set has them
+            % swapped from frame 4 -- the stream "flipped" onto the static
+            % neighbour and the static one onto the stream.
+            sz = testTrackCompute.ImSize;
+            [xx, yy] = meshgrid(1:sz(2), 1:sz(1));
+            ell = @(cx, cy) ((xx - cx)/6).^2 + ((yy - cy)/3).^2 <= 1;
+            nT = 6;
+            xs = 20 + 10*(0:nT-1);
+            stack = zeros([sz nT], 'uint16');
+            for t = 1:nT
+                f = zeros(sz, 'uint16');
+                f(ell(xs(t), 64)) = 1;
+                f(ell(48, 76)) = 2;
+                stack(:,:,t) = f;
+            end
+            sx = [48 48 48 48 48 48]; sy = [76 76 76 76 76 76];
+            wrong = struct('id', {1, 2}, 'frames', {1:nT, 1:nT}, ...
+                'x', {[xs(1:3) sx(4:6)], [sx(1:3) xs(4:6)]}, ...
+                'y', {[64 64 64 sy(4:6)], [sy(1:3) 64 64 64]}, ...
+                'labelID', {[1 1 1 2 2 2], [2 2 2 1 1 1]}, ...
+                'vx', {nan(1,nT), nan(1,nT)}, 'vy', {nan(1,nT), nan(1,nT)}, ...
+                'orientation', {zeros(1,nT), zeros(1,nT)});
+        end
+    end
+
+    methods (Test)
+
+        function testRelinkTiered_streamGivesBackStatic(tc)
+            [stack, wrong] = testTrackCompute.streamStealsStatic();
+            p = testTrackCompute.defaultP();
+            [tr, info] = trackRelinkTiered(wrong, stack, p);
+            tc.verifyNumElements(tr, 2);
+            for i = 1:2
+                tc.verifyEqual(numel(unique(tr(i).labelID)), 1, ...
+                    'each track keeps one object throughout');
+                tc.verifyEqual(tr(i).frames, 1:6);
+            end
+            tc.verifyEqual(info.nTierBefore(3), 2, 'both swapped links ambiguous');
+            tc.verifyEqual(info.nTierAfter(3), 0);
+            tc.verifyEqual(info.nChanged, 2);
+            stream = tr(arrayfun(@(t) t.labelID(1) == 1, tr));
+            tc.verifyEqual(stream.vx(4), 10, 'AbsTol', 1e-9, 'velocity recomputed at the join');
+        end
+
+        function testRelinkTiered_pinnedLinkKept(tc)
+            [stack, wrong] = testTrackCompute.streamStealsStatic();
+            p = testTrackCompute.defaultP();
+            p.pins = struct('frame', 3, 'labelID', 1, 'labelID2', 2);   % the manual edit says so
+            [tr, info] = trackRelinkTiered(wrong, stack, p);
+            tc.verifyEqual(info.nChanged, 0);
+            tc.verifyEqual(sort(arrayfun(@(t) t.labelID(4), tr)), [1 2]);
+            t1 = tr(arrayfun(@(t) t.labelID(1) == 1, tr));
+            tc.verifyEqual(t1.labelID, [1 1 1 2 2 2]);
+        end
+
+        function testRelinkTiered_clearTracksUntouched(tc)
+            % nothing ambiguous: no round runs, trackCompute output unchanged
+            stack = testTrackCompute.twoStationary(10);
+            p = testTrackCompute.defaultP();
+            ref = trackCompute(stack, p);
+            p.useTieredRelink = true;
+            tr = trackCompute(stack, p);
+            tc.verifyEqual(numel(tr), numel(ref));
+            tc.verifyEqual({tr.labelID}, {ref.labelID});
+            [~, info] = trackRelinkTiered(trackLinkLAP(trackDetectionsExtract(stack, p), p), stack, p);
+            tc.verifyEqual(info.iterations, 0);
+        end
+
+    end
+
+    % =====================================================================
     %  trackCompute  (full pipeline)
     % =====================================================================
     methods (Test)

@@ -11,6 +11,8 @@ function [tracks, mergeInfo, labelStack, events] = trackCompute(labelStack, p)
 %   Pipeline (with progress waitbar):
 %     1. trackDetectionsExtract  - regionprops features per frame  (0-40%)
 %     2. trackLinkLAP            - frame-to-frame LAP linking       (40-90%)
+%     2b. trackRelinkTiered      - optional (p.useTieredRelink): ambiguous
+%                                  links cut and re-decided from both sides
 %     3. trackGapClose           - second-pass global gap closing   (90-100%)
 %
 %   A waitbar with a Cancel button is shown for the duration.  Cancelling
@@ -93,6 +95,13 @@ function [tracks, mergeInfo, labelStack, events] = trackCompute(labelStack, p)
             return
         end
 
+        %% 2b. Tiered re-linking (optional): ambiguous links re-decided
+        %% with both sides' clean velocities (trackRelinkTiered).
+        if getf(p, 'useTieredRelink', false)
+            waitbar(0.86, wb, 'Re-deciding ambiguous links...');
+            tracks = trackRelinkTiered(tracks, labelStack, p);
+        end
+
         %% 3. Gap closing (0.88 -> 0.96).
         waitbar(0.88, wb, sprintf('Closing gaps across %d segments...', numel(tracks)));
         [tracks, events] = trackGapClose(tracks, detections, p);
@@ -121,6 +130,9 @@ function [tracks, mergeInfo, labelStack, events] = trackCompute(labelStack, p)
                 else
                     tracks = trackLinkLAP(detections, p, wb, 0.97, 0.985);
                     confirmedKeys = [];
+                end
+                if getf(p, 'useTieredRelink', false)
+                    tracks = trackRelinkTiered(tracks, labelStack, p);
                 end
                 [tracks, events] = trackGapClose(tracks, detections, p);
                 if ~isempty(confirmedKeys)
