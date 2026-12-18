@@ -11,7 +11,7 @@ function [tracks, mergeInfo, labelStack, events] = trackCompute(labelStack, p)
 %   Pipeline (with progress waitbar):
 %     1. trackDetectionsExtract  - regionprops features per frame  (0-40%)
 %     2. trackLinkLAP            - frame-to-frame LAP linking       (40-90%)
-%     2b. trackRelinkTiered      - optional (p.useTieredRelink): ambiguous
+%     2b. trackRelinkTiered      - default on (p.useTieredRelink): ambiguous
 %                                  links cut and re-decided from both sides
 %     2c. trackBridgeFused       - optional (p.useFusedBridge): a stream
 %                                  fused with a static object for a frame
@@ -99,9 +99,9 @@ function [tracks, mergeInfo, labelStack, events] = trackCompute(labelStack, p)
             return
         end
 
-        %% 2b. Tiered re-linking (optional): ambiguous links re-decided
+        %% 2b. Tiered re-linking (default on): ambiguous links re-decided
         %% with both sides' clean velocities (trackRelinkTiered).
-        if getf(p, 'useTieredRelink', false)
+        if getf(p, 'useTieredRelink', true)
             waitbar(0.86, wb, 'Re-deciding ambiguous links...');
             tracks = trackRelinkTiered(tracks, labelStack, p);
         end
@@ -145,7 +145,7 @@ function [tracks, mergeInfo, labelStack, events] = trackCompute(labelStack, p)
                     tracks = trackLinkLAP(detections, p, wb, 0.97, 0.985);
                     confirmedKeys = [];
                 end
-                if getf(p, 'useTieredRelink', false)
+                if getf(p, 'useTieredRelink', true)
                     tracks = trackRelinkTiered(tracks, labelStack, p);
                 end
                 bridgeEvents = [];

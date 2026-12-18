@@ -125,7 +125,7 @@ p.mergeMinSeedSep   = 4;      % px; min geodesic seed separation to attempt a me
 p.velocityAlpha     = 0.7;
 p.velocityMinFrames = 2;
 
-p.useTieredRelink   = false;
+p.useTieredRelink   = true;   % on by default: about half the wrong links in simulation
 p.relinkIterations  = 3;
 
 p.useFusedBridge         = false;
